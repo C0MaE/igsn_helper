@@ -8,6 +8,16 @@ from pathlib import Path
 from typing import Optional
 
 ENV_PATH = Path(__file__).parent / ".env"
+
+# Repository conventions, the same for every record; adjust for another repository.
+PUBLISHER = {
+    "name": "Kiel University",
+    "publisherIdentifier": "https://ror.org/04v76ef78",
+    "publisherIdentifierScheme": "ROR",
+    "schemeURI": "https://ror.org/",
+}
+SCHEMA_VERSION = "http://datacite.org/schema/kernel-4"
+
 ORCID_RE = re.compile(r"\d{4}-\d{4}-\d{4}-\d{3}[\dX]")
 
 

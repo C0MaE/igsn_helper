@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 from datetime import datetime, timezone
@@ -58,11 +59,18 @@ class ProvenanceRecorder:
         self.evaluation: Optional[dict] = None
         self.loading: dict = {}
         self.enrichment: Optional[dict] = None
+        self.error: Optional[str] = None
+        self.last_response: Optional[LLMResponse] = None
 
     def record_pass(self, name: str, response: LLMResponse, prompt: str) -> None:
         entry = {"pass": name, "promptChars": len(prompt)}
         entry.update(response.provenance())
         self.passes.append(entry)
+        self.last_response = response
+
+    def record_failed_pass(self, name: str, error: str, prompt: str) -> None:
+        """A model call without a usable answer, e.g. cut off at the token limit."""
+        self.passes.append({"pass": name, "promptChars": len(prompt), "error": error})
 
     def record_findings(self, findings: list) -> None:
         self.findings.extend(f.as_dict() for f in findings)
@@ -79,14 +87,20 @@ class ProvenanceRecorder:
         self.evaluation = summary
 
     def build(self) -> dict:
+        try:
+            file_hash = hashlib.sha256(self.source_file.read_bytes()).hexdigest()
+        except OSError:
+            file_hash = None
         return {
             "generatedBy": "igsn_helper",
+            "error": self.error,
             "gitRevision": _git_revision(),
             "gitDirty": _git_dirty(),
             "generatedAt": self.started_at.isoformat(),
             "source": {
                 "filename": self.source_file.name,
-                "sha256": sha256_text(self.source_text),
+                "fileSha256": file_hash,
+                "sha256": sha256_text(self.source_text),  # of the text the loader extracted
                 "chars": len(self.source_text),
                 **self.loading,
             },

@@ -14,3 +14,23 @@ dependencies = [
 
 [tool.uv]
 package = false
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "ruff>=0.17.8",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.ruff]
+line-length = 130
+target-version = "py311"
+
+[tool.ruff.lint]
+# Errors and likely bugs only; the code base has its own style.
+select = ["E9", "F", "B"]
+# B023: closures are called inside the loop; B905: zip lengths match by construction.
+ignore = ["E731", "B023", "B905"]

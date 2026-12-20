@@ -1,14 +1,34 @@
+import re
 from pathlib import Path
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.lib.units import inch
-from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer, PageBreak
+from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer
 from reportlab.lib import colors
 from reportlab.lib.enums import TA_LEFT, TA_CENTER, TA_JUSTIFY, TA_RIGHT
+from xml.sax.saxutils import escape
 
 
 PDF_OUTPUT_PATH = Path("./pdf")
-PDF_OUTPUT_PATH.mkdir(exist_ok=True)
+
+
+SUBSCRIPT_CHARS = "₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎"
+SUPERSCRIPT_CHARS = "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾"
+PLAIN_CHARS = "0123456789+-=()"
+SCRIPT_RUN_RE = re.compile(f"([{SUBSCRIPT_CHARS}]+)|([{SUPERSCRIPT_CHARS}]+)")
+
+
+def _scripts(match: re.Match) -> str:
+    """Unicode sub-/superscripts (Co₃O₄) as markup: Helvetica has no glyphs for them."""
+    sub, sup = match.groups()
+    if sub:
+        return f"<sub>{sub.translate(str.maketrans(SUBSCRIPT_CHARS, PLAIN_CHARS))}</sub>"
+    return f"<super>{sup.translate(str.maketrans(SUPERSCRIPT_CHARS, PLAIN_CHARS))}</super>"
+
+
+def _x(value) -> str:
+    """Record text as Paragraph content: reportlab parses <, > and & as markup."""
+    return SCRIPT_RUN_RE.sub(_scripts, escape(str(value if value is not None else "")))
 
 
 def generate_igsn_pdf(igsn_data, filename=None, generated_by_ai=True):
@@ -22,6 +42,7 @@ def generate_igsn_pdf(igsn_data, filename=None, generated_by_ai=True):
             title = title[:40]
         filename = f"igsn_{title}.pdf" if title else "igsn_document.pdf"
 
+    PDF_OUTPUT_PATH.mkdir(exist_ok=True)
     output_file = PDF_OUTPUT_PATH / filename
 
     doc = SimpleDocTemplate(
@@ -56,15 +77,6 @@ def generate_igsn_pdf(igsn_data, filename=None, generated_by_ai=True):
         fontName='Helvetica-Bold'
     )
 
-    subheading_style = ParagraphStyle(
-        'CustomSubHeading',
-        parent=styles['Heading3'],
-        fontSize=10,
-        textColor=colors.HexColor('#333333'),
-        spaceAfter=4,
-        spaceBefore=4,
-        fontName='Helvetica-Bold'
-    )
 
     normal_style = ParagraphStyle(
         'CustomNormal',
@@ -84,13 +96,13 @@ def generate_igsn_pdf(igsn_data, filename=None, generated_by_ai=True):
 
     if igsn_data.get('titles'):
         title_text = igsn_data['titles'][0].get('title', 'Untitled')
-        elements.append(Paragraph(title_text, title_style))
+        elements.append(Paragraph(_x(title_text), title_style))
         elements.append(Spacer(1, 0.1*inch))
 
         alt_titles = [t for t in igsn_data.get('titles', []) if t.get('titleType') == 'AlternativeTitle']
         if alt_titles:
             for alt_title in alt_titles:
-                elements.append(Paragraph(f"<i>Alternative: {alt_title.get('title')}</i>", small_style))
+                elements.append(Paragraph(f"<i>Alternative: {_x(alt_title.get('title'))}</i>", small_style))
 
         elements.append(Spacer(1, 0.15*inch))
 
@@ -134,15 +146,15 @@ def generate_igsn_pdf(igsn_data, filename=None, generated_by_ai=True):
                         orcid_id = id_obj.get('nameIdentifier', '').replace('https://orcid.org/', '')
                         orcid_text = f"ORCID: {orcid_id}"
 
-            author_info = f"<b>{idx}. {name}</b>"
+            author_info = f"<b>{idx}. {_x(name)}</b>"
             if given_name or family_name:
-                author_info += f" ({given_name} {family_name})"
+                author_info += f" ({_x(given_name)} {_x(family_name)})"
             elements.append(Paragraph(author_info, small_style))
 
             if affiliation_text:
-                elements.append(Paragraph(f"<i>Affiliation: {affiliation_text}</i>", small_style))
+                elements.append(Paragraph(f"<i>Affiliation: {_x(affiliation_text)}</i>", small_style))
             if orcid_text:
-                elements.append(Paragraph(orcid_text, small_style))
+                elements.append(Paragraph(_x(orcid_text), small_style))
 
             elements.append(Spacer(1, 0.05*inch))
 
@@ -155,15 +167,15 @@ def generate_igsn_pdf(igsn_data, filename=None, generated_by_ai=True):
             for contributor in contributors:
                 if contributor.get('name'):
                     contrib_type = contributor.get('contributorType', '')
-                    contrib_text = f"<b>{contributor.get('name')}</b>"
+                    contrib_text = f"<b>{_x(contributor.get('name'))}</b>"
                     if contrib_type:
-                        contrib_text += f" ({contrib_type})"
+                        contrib_text += f" ({_x(contrib_type)})"
                     elements.append(Paragraph(contrib_text, small_style))
 
                     if contributor.get('affiliation'):
                         affiliations = [a.get('name', '') for a in contributor['affiliation']]
                         aff_text = "; ".join(affiliations)
-                        elements.append(Paragraph(f"<i>Affiliation: {aff_text}</i>", small_style))
+                        elements.append(Paragraph(f"<i>Affiliation: {_x(aff_text)}</i>", small_style))
 
                     elements.append(Spacer(1, 0.04*inch))
 
@@ -178,9 +190,9 @@ def generate_igsn_pdf(igsn_data, filename=None, generated_by_ai=True):
                 if desc_text:
                     desc_type = desc.get('descriptionType', '')
                     if desc_type:
-                        elements.append(Paragraph(f"<b>{desc_type}:</b> {desc_text}", normal_style))
+                        elements.append(Paragraph(f"<b>{_x(desc_type)}:</b> {_x(desc_text)}", normal_style))
                     else:
-                        elements.append(Paragraph(desc_text, normal_style))
+                        elements.append(Paragraph(_x(desc_text), normal_style))
             elements.append(Spacer(1, 0.1*inch))
 
     if igsn_data.get('subjects'):
@@ -188,7 +200,7 @@ def generate_igsn_pdf(igsn_data, filename=None, generated_by_ai=True):
         if keywords:
             elements.append(Paragraph("Keywords", heading_style))
             keywords_text = ", ".join(keywords)
-            elements.append(Paragraph(keywords_text, normal_style))
+            elements.append(Paragraph(_x(keywords_text), normal_style))
             elements.append(Spacer(1, 0.1*inch))
 
     elements.append(Paragraph("Resource Information", heading_style))
@@ -241,9 +253,9 @@ def generate_igsn_pdf(igsn_data, filename=None, generated_by_ai=True):
                 date_type = date_entry.get('dateType', '')
                 date_info = date_entry.get('dateInformation', '')
 
-                date_str = f"<b>{date_type}:</b> {date_text}"
+                date_str = f"<b>{_x(date_type)}:</b> {_x(date_text)}"
                 if date_info:
-                    date_str += f" ({date_info})"
+                    date_str += f" ({_x(date_info)})"
                 elements.append(Paragraph(date_str, small_style))
             elements.append(Spacer(1, 0.1*inch))
 
@@ -252,10 +264,10 @@ def generate_igsn_pdf(igsn_data, filename=None, generated_by_ai=True):
         if related:
             elements.append(Paragraph("Related Identifiers", heading_style))
             for rel_id in related:
-                rel_text = f"<b>{rel_id.get('relationType', '')}:</b> {rel_id.get('relatedIdentifier', '')}"
+                rel_text = f"<b>{_x(rel_id.get('relationType', ''))}:</b> {_x(rel_id.get('relatedIdentifier', ''))}"
                 rel_type = rel_id.get('relatedIdentifierType', '')
                 if rel_type:
-                    rel_text += f" ({rel_type})"
+                    rel_text += f" ({_x(rel_type)})"
                 elements.append(Paragraph(rel_text, small_style))
             elements.append(Spacer(1, 0.1*inch))
 

@@ -1,11 +1,17 @@
 import json
+import sys
 import time
 from pathlib import Path
+from typing import Optional
+
+from pydantic import BaseModel, ValidationError
+
 from documents import LoadedDocument, is_input_file, load_document
-from prompts import MAX_DOCUMENT_CHARS, get_igsn_extraction_prompt, get_sample_writing_prompt
+from prompts import (MAX_DOCUMENT_CHARS, get_igsn_extraction_prompt, get_sample_batch_prompt,
+                     get_sample_index_prompt, get_sample_writing_prompt)
 from pdf_generator import generate_igsn_pdf
-from igsn import IGSNExtraction, SampleText
-from llm_client import OllamaClient
+from igsn import IGSNExtraction, SampleBatch, SampleIndex, SampleText
+from llm_client import GenerationError, LLMResponse, OllamaClient, OutputTooLong
 from postprocess import build_records, verify_extraction
 import config
 from provenance import ProvenanceRecorder
@@ -14,12 +20,10 @@ import enrich
 import validators
 
 PATH = Path("./data")
-PATH.mkdir(exist_ok=True)
 JSON_OUTPUT_PATH = Path("./json")
-JSON_OUTPUT_PATH.mkdir(exist_ok=True)
 
-EXTRACTION_SCHEMA = IGSNExtraction.model_json_schema()
-SAMPLE_TEXT_SCHEMA = SampleText.model_json_schema()
+BATCH_SIZE = 8
+RETRIES = 1
 
 
 def format_time(seconds):
@@ -61,22 +65,74 @@ def load_documents(files: list[Path]) -> list[LoadedDocument]:
         documents.append(doc)
     return documents
 
-def extract_data_to_json(client: OllamaClient, file_data: str):
-    """Run the extraction pass. Returns (extraction, response, prompt)."""
+def ask_json(client: OllamaClient, prompt: str, model: type[BaseModel], recorder, name: str) -> dict:
+    """One model call whose answer must parse as `model`. An unusable answer is
+    asked again with another seed (the same seed would give the same answer)."""
+    base_seed = client.options.get("seed", 0)
+    for attempt in range(RETRIES + 1):
+        label = name if not attempt else f"{name} (retry {attempt})"
+        try:
+            response = client.chat(prompt, schema=model.model_json_schema(), think=False,
+                                   seed=base_seed + attempt if attempt else None)
+        except GenerationError as e:
+            recorder.record_failed_pass(label, str(e), prompt)
+            raise
+        recorder.record_pass(label, response, prompt)
+        try:
+            return model.model_validate_json(response.content).model_dump(exclude_none=True)
+        except ValidationError as e:
+            problem = f"{e.error_count()} schema error(s), e.g. {e.errors()[0]['msg']}"
+            if attempt == RETRIES:
+                raise GenerationError(f"{name}: unusable answer ({problem})") from e
+            print(f"  └─ [WARN] {name}: unusable answer ({problem}), asking again")
+
+
+def _timing(response: LLMResponse) -> str:
+    return "cached" if response.cached else format_time(response.duration_s)
+
+
+def extract_split(client: OllamaClient, file_data: str, recorder,
+                  batch_size: Optional[int] = None) -> tuple[dict, list[str]]:
+    """Pass 1 in steps for documents with too many samples for one answer:
+    shared metadata and sample labels first, then the samples in batches."""
+    batch_size = batch_size or BATCH_SIZE
+    changes = []
+    index = ask_json(client, get_sample_index_prompt(file_data), SampleIndex, recorder, "extract index")
+    labels = [s["label"].strip() for s in index["samples"] if s["label"].strip()]
+    print(f"  └─ {len(labels)} sample(s) listed, extracting in batches of {batch_size}")
+    samples = []
+    for start in range(0, len(labels), batch_size):
+        batch = labels[start:start + batch_size]
+        name = f"extract samples {start + 1}-{start + len(batch)}"
+        result = ask_json(client, get_sample_batch_prompt(file_data, batch, start + 1),
+                          SampleBatch, recorder, name)
+        got = result["samples"]
+        print(f"  └─ {name}: {len(got)} sample(s)")
+        if len(got) != len(batch):
+            changes.append(f"{name}: asked for {len(batch)} sample(s), got {len(got)}, please check the sample list")
+        samples += got
+    return {"shared": index["shared"], "samples": samples}, changes
+
+
+def extract_data_to_json(client: OllamaClient, file_data: str, recorder, split: bool = False) -> tuple[dict, list[str]]:
+    """Pass 1. One call; if the answer gets too long, in steps (extract_split).
+    Returns (extraction, notes on how it was extracted)."""
     print(f"Starting data extraction with Ollama ({client.model})...")
-    prompt = get_igsn_extraction_prompt(file_data)
-    print(f"  └─ Prompt length: {len(prompt)} characters")
-
-    response = client.chat(prompt, schema=EXTRACTION_SCHEMA, think=False)
-
-    if response.cached:
-        print("  └─ Cache hit")
+    if not split:
+        prompt = get_igsn_extraction_prompt(file_data)
+        print(f"  └─ Prompt length: {len(prompt)} characters")
+        try:
+            result = ask_json(client, prompt, IGSNExtraction, recorder, "extract")
+            print(f"  └─ {len(result['samples'])} sample(s) extracted"
+                  f" ({_timing(recorder.last_response)})")
+            return result, []
+        except OutputTooLong as e:
+            print(f"  └─ [WARN] {e}\n  └─ extracting in steps instead")
+            note = "answer too long for one call, extracted in steps"
     else:
-        print(f"Response from Ollama received ({format_time(response.duration_s)})")
-
-    result = json.loads(response.content)
-    print("JSON parsed successfully")
-    return result, response, prompt
+        note = "extracted in steps (--split)"
+    result, changes = extract_split(client, file_data, recorder)
+    return result, [note] + changes
 
 
 def write_sample_texts(client: OllamaClient, extraction: dict, source_name: str, recorder):
@@ -88,14 +144,11 @@ def write_sample_texts(client: OllamaClient, extraction: dict, source_name: str,
         label = sample.get("sampleCode") or f"sample {i + 1}"
         prompt = get_sample_writing_prompt(extraction, i, source_name)
         try:
-            response = client.chat(prompt, schema=SAMPLE_TEXT_SCHEMA, think=False)
-            text = json.loads(response.content)
-            recorder.record_pass(f"write sample {i + 1}", response, prompt)
+            text = ask_json(client, prompt, SampleText, recorder, f"write sample {i + 1}")
             texts.append(text)
-            timing = "cached" if response.cached else format_time(response.duration_s)
-            print(f"  {i + 1:2d}. {label}: {text.get('title', '')[:70]}  ({timing})")
+            print(f"  {i + 1:2d}. {label}: {text.get('title', '')[:70]}  ({_timing(recorder.last_response)})")
             notes += [(i, issue) for issue in text.get("issues") or [] if issue.strip()]
-        except Exception as e:
+        except GenerationError as e:
             print(f"  {i + 1:2d}. {label}: [ERROR] {e}")
             texts.append(None)
     return texts, notes
@@ -110,6 +163,7 @@ def save_igsn_data(documents):
     igsn-request-*.json files. documents: [(source_file, records, recorder)]
     """
     print(f"\nSaving records of {len(documents)} document(s)...")
+    JSON_OUTPUT_PATH.mkdir(exist_ok=True)
 
     saved_files = []
     for source_file, records, recorder in documents:
@@ -142,7 +196,8 @@ def generate_pdfs_from_igsn(documents, generated_by_ai=True):
                 print(f"  [ERROR] Generating PDF for {filename}: {str(e)}")
     return saved_files
 
-def main(model=None, host=None, use_cache=True, max_tokens=None, files=None, write=True, lookups=True):
+def main(model=None, host=None, use_cache=True, max_tokens=None, files=None, write=True, lookups=True,
+         split=False):
     total_start = time.time()
     print("Starting IGSN data extraction...\n")
 
@@ -163,6 +218,7 @@ def main(model=None, host=None, use_cache=True, max_tokens=None, files=None, wri
         print(f"Using {len(files)} file(s) given on the command line\n")
     else:
         print("Loading files from ./data...")
+        PATH.mkdir(exist_ok=True)
         files = get_all_unused_files()
         print(f"  └─ {len(files)} file(s) found\n")
 
@@ -174,6 +230,7 @@ def main(model=None, host=None, use_cache=True, max_tokens=None, files=None, wri
 
     print("=" * 50)
     processed = []
+    failed: list[tuple[Path, str]] = []
     extraction_start = time.time()
     for idx, document in enumerate(data, 1):
         source_file, file_data = document.path, document.text
@@ -181,8 +238,8 @@ def main(model=None, host=None, use_cache=True, max_tokens=None, files=None, wri
         recorder = ProvenanceRecorder(source_file, file_data)
         recorder.record_loading(document)
         try:
-            extraction, response, prompt = extract_data_to_json(client, file_data)
-            recorder.record_pass("extract", response, prompt)
+            extraction, extract_notes = extract_data_to_json(client, file_data, recorder, split=split)
+            recorder.record_changes(extract_notes)
 
             extraction, verify_changes = verify_extraction(extraction, file_data)
             recorder.record_changes(verify_changes)
@@ -246,8 +303,16 @@ def main(model=None, host=None, use_cache=True, max_tokens=None, files=None, wri
 
             processed.append((source_file, records, recorder))
             print()
+        except KeyboardInterrupt:
+            raise
         except Exception as e:
-            print(f"  [ERROR] {str(e)}\n")
+            message = f"{type(e).__name__}: {e}"
+            print(f"  [ERROR] {message}\n")
+            failed.append((source_file, message))
+            recorder.error = message
+            JSON_OUTPUT_PATH.mkdir(exist_ok=True)
+            sidecar = recorder.write(JSON_OUTPUT_PATH / f"{_safe_name(source_file.stem)}.json")
+            print(f"     └─ what happened up to the error: {sidecar}\n")
 
     extraction_time = time.time() - extraction_start
 
@@ -261,16 +326,21 @@ def main(model=None, host=None, use_cache=True, max_tokens=None, files=None, wri
     pdf_time = time.time() - pdf_start
 
     total_time = time.time() - total_start
-    print(f"\nTiming:")
+    print("\nTiming:")
     print(f"  └─ Conversion: {format_time(convert_time)}")
     print(f"  └─ Extraction: {format_time(extraction_time)}")
     print(f"  └─ PDF generation: {format_time(pdf_time)}")
     print(f"  └─ Total: {format_time(total_time)}")
-    print(f"\nDone.")
+    if failed:
+        print(f"\n[ERROR] {len(failed)} of {len(data)} document(s) failed:")
+        for source_file, message in failed:
+            print(f"  └─ {source_file.name}: {message}")
+    print("\nDone.")
 
     return {
         'json_files': json_files,
-        'pdf_files': pdf_files
+        'pdf_files': pdf_files,
+        'failed': failed,
     }
 
 if __name__ == "__main__":
@@ -285,16 +355,20 @@ if __name__ == "__main__":
                         help="Skip the writing pass; titles/abstracts come from the document text")
     parser.add_argument("--no-lookup", action="store_true",
                         help="Skip ORCID/ROR lookups (enrich later with enrich.py)")
+    parser.add_argument("--split", action="store_true",
+                        help="Extract in steps (sample list, then batches) right away; "
+                             "otherwise only when one answer gets too long")
     parser.add_argument("files", nargs="*", help="Documents to process (default: all in ./data)")
     args = parser.parse_args()
 
     result = main(model=args.model, host=args.host, use_cache=not args.no_cache,
                   max_tokens=args.max_tokens, files=args.files, write=not args.no_write,
-                  lookups=not args.no_lookup)
-    print(f"\nOutput files:")
+                  lookups=not args.no_lookup, split=args.split)
+    print("\nOutput files:")
     print(f"  JSON files: {len(result['json_files'])}")
     for f in result['json_files']:
         print(f"    └─ {f}")
     print(f"  PDF files: {len(result['pdf_files'])}")
     for f in result['pdf_files']:
         print(f"    └─ {f}")
+    sys.exit(1 if result['failed'] else 0)

@@ -6,6 +6,8 @@ import re
 from dataclasses import dataclass
 from typing import Any, Iterator
 
+from config import PUBLISHER, SCHEMA_VERSION
+
 ORCID_RE = re.compile(r"\d{4}-\d{4}-\d{4}-\d{3}[\dX]")
 DOI_RE = re.compile(r"10\.\d{4,9}/[^\s\"'<>]+")
 ROR_RE = re.compile(r"ror\.org/(0[a-hj-km-np-tv-z0-9]{6}\d{2})", re.IGNORECASE)
@@ -109,7 +111,7 @@ def check_publisher_untouched(igsn_data: dict) -> list[Finding]:
     """The publisher and schemaVersion are fixed fields, not extracted ones."""
     findings: list[Finding] = []
 
-    expected_schema = "http://datacite.org/schema/kernel-4"
+    expected_schema = SCHEMA_VERSION
     if igsn_data.get("schemaVersion") != expected_schema:
         findings.append(
             Finding(
@@ -122,14 +124,14 @@ def check_publisher_untouched(igsn_data: dict) -> list[Finding]:
         )
 
     publisher = igsn_data.get("publisher") or {}
-    if publisher.get("name") != "Kiel University":
+    if publisher.get("name") != PUBLISHER["name"]:
         findings.append(
             Finding(
                 severity="warning",
                 kind="fixed-field",
                 path="publisher.name",
                 value=str(publisher.get("name")),
-                message="Expected 'Kiel University'",
+                message=f"Expected {PUBLISHER['name']!r}",
             )
         )
     return findings

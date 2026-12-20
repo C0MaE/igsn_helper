@@ -7,17 +7,11 @@ import re
 from datetime import date
 from typing import Optional
 
+from config import PUBLISHER, SCHEMA_VERSION
 from igsn import IGSN
 from validators import ORCID_RE, _normalize
 
-PUBLISHER = {
-    "name": "Kiel University",
-    "publisherIdentifier": "https://ror.org/04v76ef78",
-    "publisherIdentifierScheme": "ROR",
-    "schemeURI": "https://ror.org/",
-}
-SCHEMA_VERSION = "http://datacite.org/schema/kernel-4"
-# Repository conventions; adjust for another repository.
+# Repository conventions; adjust for another repository (publisher: config.py).
 RESOURCE_TYPE_GENERAL = "PhysicalObject"
 RESOURCE_TYPE = "Material sample"
 DEFAULT_LANGUAGE = "en"

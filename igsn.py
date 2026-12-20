@@ -182,3 +182,19 @@ class SampleText(BaseModel):
     abstract: str
     keywords: List[str]
     issues: List[str]
+
+
+# Split extraction for documents with too many samples for one answer:
+# first the shared metadata and a list of the samples, then the samples in batches.
+
+class SampleLabel(BaseModel):
+    label: str
+
+
+class SampleIndex(BaseModel):
+    shared: SharedMetadata
+    samples: List[SampleLabel]
+
+
+class SampleBatch(BaseModel):
+    samples: List[ExtractedSample]

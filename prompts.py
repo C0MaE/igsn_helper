@@ -1,4 +1,4 @@
-"""Extraction prompt."""
+"""Prompts for extraction (pass 1) and writing (pass 2)."""
 
 import json
 from pathlib import Path
@@ -161,3 +161,38 @@ def get_igsn_extraction_prompt(file_data: str, max_chars: int = MAX_DOCUMENT_CHA
     if len(file_data) > max_chars:
         print(f"  [WARN] Document truncated from {len(file_data)} to {max_chars} characters")
     return IGSN_EXTRACTION_PROMPT.format(text=file_data[:max_chars])
+
+
+# Split extraction: the task comes after the document, so every call of one
+# document starts with the same text and Ollama can reuse its prompt cache.
+SAMPLE_INDEX_TASK = """
+THIS STEP
+The document describes too many samples for one answer, so they are
+extracted in steps. In this step fill "shared" completely, and for "samples"
+give only a label per sample: its sampleCode as written, or, if it has none,
+the first words that describe it (e.g. the first cells of its table row).
+Every sample exactly once, in the order of the document.
+"""
+
+SAMPLE_BATCH_TASK = """
+THIS STEP
+The document describes too many samples for one answer, so they are
+extracted in steps. In this step extract only the samples listed below,
+exactly one entry per listed sample, in this order. Do not include any other
+sample.
+
+{labels}
+"""
+
+
+def get_sample_index_prompt(file_data: str, max_chars: int = MAX_DOCUMENT_CHARS) -> str:
+    """Split extraction, step 1: shared metadata and one label per sample."""
+    return IGSN_EXTRACTION_PROMPT.format(text=file_data[:max_chars]) + SAMPLE_INDEX_TASK
+
+
+def get_sample_batch_prompt(file_data: str, labels: list[str], start: int,
+                            max_chars: int = MAX_DOCUMENT_CHARS) -> str:
+    """Split extraction, step 2: full entries for the samples labels[...],
+    numbered from start (1-based) as in the whole document."""
+    listed = "\n".join(f"{start + i}. {label}" for i, label in enumerate(labels))
+    return IGSN_EXTRACTION_PROMPT.format(text=file_data[:max_chars]) + SAMPLE_BATCH_TASK.format(labels=listed)

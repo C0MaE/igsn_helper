@@ -50,8 +50,15 @@ uv run python main.py --model qwen3:8b path/to/file.pdf  # selected documents
 | `--no-lookup` | skip ORCID/ROR lookups |
 | `--no-cache` | ignore cached model answers |
 | `--max-tokens` | limit per model answer (default 8192) |
+| `--split` | extract in steps right away (see below) |
 
-Model answers are cached by content hash in `.llm_cache/`, so changes to rules and checks can be re-run on existing results in seconds. A looping model is stopped early; its partial output is kept in `.llm_debug/`.
+Model answers are cached by content hash in `.llm_cache/`, so changes to rules and checks can be re-run on existing results in seconds. The cache also stores the model's digest: after `ollama pull` updates a model under the same tag, its old answers are not reused. A looping model is stopped early; its partial output is kept in `.llm_debug/`.
+
+The context window (`num_ctx`) holds prompt and answer together; Ollama would silently drop the start of a prompt that does not fit. It is therefore sized per call from the prompt length (at least 16384 tokens, at most 32768), and a call that fills it completely is reported as an error.
+
+Documents with many samples can need a longer answer than `--max-tokens` allows. Then pass 1 runs in steps: first the shared metadata and a list of the samples, then the samples in batches of eight (`BATCH_SIZE` in `main.py`). `--split` does this right away.
+
+An answer that does not match the expected JSON schema is asked again once with another seed. A document that still fails gets a provenance file with the error; the run ends with a list of failed documents and exit status 1.
 
 Other tools:
 
@@ -66,7 +73,7 @@ uv run python benchmark.py [--run]        # score outputs against curated record
 For every document `data/<name>`:
 
 - `json/<name>.json`: a list of DataCite records, one per sample
-- `json/<name>.provenance.json`: source file and hash, model and options, prompt hashes, every change made by the code, lookup status, validation findings and benchmark score
+- `json/<name>.provenance.json`: source file and hashes (of the file and of the extracted text), model, its digest and options, prompt hashes and token counts, failed calls, every change made by the code, lookup status, validation findings and benchmark score; for a failed document the error
 - `pdf/<name>__<nn>_<title>.pdf`: one summary per sample
 
 ## Configuration
@@ -80,7 +87,7 @@ For every document `data/<name>`:
 | `IGSN_CURATOR_AFFILIATION`, `IGSN_CURATOR_AFFILIATION_ROR` | the curator's affiliation |
 | `OLLAMA_HOST` | Ollama server URL |
 
-Repository conventions are fixed in `postprocess.py`: publisher (Kiel University), `resourceTypeGeneral` `PhysicalObject`, `resourceType` `Material sample`, publication year (registration year unless the document states one) and the mapping of stated roles to DataCite contributor types (`ROLE_MAP`). Adjust them there for another repository.
+Repository conventions are fixed in `config.py` (publisher: Kiel University, schema version) and `postprocess.py`: `resourceTypeGeneral` `PhysicalObject`, `resourceType` `Material sample`, publication year (registration year unless the document states one) and the mapping of stated roles to DataCite contributor types (`ROLE_MAP`). Adjust them there for another repository.
 
 Style examples for pass 2 are read from `style_examples.json` (template: `style_examples.example.json`). Without it, pass 2 runs without examples.
 
@@ -107,6 +114,16 @@ Submissions contain unpublished sample descriptions and personal data. `data/`, 
 - Scanned PDFs need OCR first; XFA forms may lose field values (both are reported).
 - Accuracy has been measured on a small set of curated submissions; more curated examples make the benchmark more reliable.
 
+## Development
+
+```bash
+uv sync                  # includes pytest and ruff
+uv run pytest            # no Ollama needed: model calls are faked
+uv run ruff check .
+```
+
+Tests use made-up documents and records only; never add real submissions or curated records to `tests/`. GitHub Actions runs both on every push.
+
 ## Project layout
 
 | File | Purpose |
@@ -122,4 +139,5 @@ Submissions contain unpublished sample descriptions and personal data. `data/`, 
 | `provenance.py` | provenance sidecar files |
 | `benchmark.py` | scoring against curated records |
 | `pdf_generator.py` | PDF summaries |
-| `config.py` | `.env` loading, data curator |
+| `config.py` | `.env` loading, data curator, publisher |
+| `tests/` | tests with made-up data |
